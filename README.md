@@ -106,3 +106,68 @@ virtual environment, and invokes `python -m agents590 <agent> -i <instruction>`.
 Credentials are read from the explicit environment file on the host and passed
 as process environment values; the file itself is not uploaded. New agents need
 no new Harbor adapter.
+
+## Project skills for sgopal_agent
+
+Put project skills in `<working directory>/skills/<name>/SKILL.md`, with YAML
+frontmatter containing nonempty `name` and `description` strings. At startup,
+`sgopal_agent` includes those fields and each relative path in its skill catalog.
+The model uses `read_file` to load relevant instructions and referenced files
+only when needed. Skills do not override the user's request.
+
+Discovery checks only immediate skill folders under `skills/`. Missing,
+unreadable, malformed, or out-of-workspace skill files are skipped. No global
+installation directory or new tool is required.
+
+## Bootstrap sgopal_agent in a devcontainer
+
+Open this `590_agents` folder in VS Code with Docker running and the Dev
+Containers extension installed. Choose **Dev Containers: Reopen in Container**.
+The first startup runs `make check` and `make test`; no model calls are made.
+
+This workspace uses a named Docker volume instead of mounting your host source.
+On first creation, Docker seeds it from the image's snapshot of your current
+`src/`, tests, and project configuration, including uncommitted source changes.
+The host `.git`, `.env`, virtual environment, and Docker socket are not mounted
+by this configuration. A new local Git repository on branch `bootstrap` contains
+an initial snapshot commit so you can review edits with `git diff`.
+
+In the container terminal, start with API-free checks:
+
+```sh
+uv run --locked agents590 --list
+make check
+make test
+```
+
+To run your agent, create a separate credential file inside the container:
+
+```sh
+cp .env.example /home/dev/agent.env
+chmod 600 /home/dev/agent.env
+```
+
+Open `/home/dev/agent.env` in the container's editor and enter your existing
+subscription key, deployment alias, and endpoint. This file is outside the
+workspace and is not committed or baked into the image. It may need to be
+recreated after a rebuild. Do not put credentials in the instruction or commands.
+
+Then try one small development task (this makes billable model requests):
+
+```sh
+uv run --locked agents590 sgopal_agent --cwd /workspaces/590_agents \
+  --env-file /home/dev/agent.env \
+  -i "Read AGENTS.md. Add a pytest test for reading a missing file. Run make check and make test, then summarize your changes. Do not commit."
+```
+
+Review `git diff`, run `make check` and `make test` yourself, and keep only changes
+you understand. Each new invocation loads the edited source. Skills placed in
+this workspace's `skills/<name>/SKILL.md` are discovered normally.
+
+Edits persist in the Docker volume and do not update the host checkout. Rebuilding
+the image does not overwrite an existing volume with newer host source. Use
+**File: Save As** from the container editor to copy reviewed files to your host,
+or export a patch for review. A fresh volume is needed to seed a fresh snapshot;
+keep any work you want before removing a volume. The container has network access
+for dependencies and model requests; it is development isolation, not a security
+boundary against hostile code. No live self-editing run is started automatically.

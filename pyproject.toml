@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "openai>=2,<3",
     "python-dotenv>=1,<2",
+    "pyyaml>=6,<7",
 ]
 
 [project.scripts]
@@ -16,12 +17,14 @@ openai-smoke = "agents590.smoke:main"
 [project.entry-points."agents590.agents"]
 krisj_starter = "agents590.krisj_starter:StarterAgent"
 krisj_echo = "agents590.krisj_echo:EchoAgent"
+sgopal_agent = "agents590.sgopal_agent:StarterAgent"
 
 [dependency-groups]
 dev = [
     "pyright>=1.1,<2",
     "pytest>=8,<10",
     "ruff>=0.14,<1",
+    "types-pyyaml>=6,<7",
 ]
 
 [build-system]
