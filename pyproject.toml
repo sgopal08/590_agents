@@ -18,6 +18,8 @@ openai-smoke = "agents590.smoke:main"
 krisj_starter = "agents590.krisj_starter:StarterAgent"
 krisj_echo = "agents590.krisj_echo:EchoAgent"
 sgopal_agent = "agents590.sgopal_agent:StarterAgent"
+sanjana_katie_agent_fixed = "agents590.sanjana_katie_agent_fixed:FixedAgent"
+sanjana_katie_agent_adaptive = "agents590.sanjana_katie_agent_adaptive:AdaptiveAgent"
 
 [dependency-groups]
 dev = [

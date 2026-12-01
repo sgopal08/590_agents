@@ -3,9 +3,12 @@
 import json
 import os
 import subprocess
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from openai import AsyncOpenAI
 from openai.types.responses import FunctionToolParam, ResponseInputItemParam
 
 from agents590.contracts import RunContext
@@ -97,66 +100,96 @@ class StarterAgent:
         settings = self.provider_settings(context)
         task_root = context.cwd.resolve()
         instructions = PROMPT + skill_catalog(task_root)
-        conversation: list[ResponseInputItemParam] = [{"role": "user", "content": instruction}]
-        tool_call_count = 0
-
         recorder = AtifRecorder(instruction, settings.model)
+
+        async def dispatch(name: str, arguments: str) -> str:
+            return run_tool(task_root, name, arguments)
+
         try:
             async with settings.create_async_client() as client:
-                for _ in range(MAX_TOOL_CALLS + 1):
-                    response = await client.responses.create(
-                        model=settings.model,
-                        instructions=instructions,
-                        input=conversation,
-                        tools=TOOLS,
-                        store=False,
-                        background=False,
-                    )
-                    recorder.record_response(response)
-                    function_calls = [
-                        item for item in response.output if item.type == "function_call"
-                    ]
-                    if not function_calls:
-                        answer = response.output_text.strip()
-                        if not answer:
-                            raise RuntimeError(
-                                "The model returned neither a tool call nor a final answer."
-                            )
-                        return answer
-
-                    if tool_call_count + len(function_calls) > MAX_TOOL_CALLS:
-                        raise RuntimeError(
-                            f"The agent exceeded its limit of {MAX_TOOL_CALLS} tool calls."
-                        )
-                    if response.output_text:
-                        conversation.append({"role": "assistant", "content": response.output_text})
-
-                    for function_call in function_calls:
-                        conversation.append(
-                            {
-                                "type": "function_call",
-                                "call_id": function_call.call_id,
-                                "name": function_call.name,
-                                "arguments": function_call.arguments,
-                            }
-                        )
-                        output = _run_tool(task_root, function_call.name, function_call.arguments)
-                        recorder.record_result(function_call.call_id, output)
-                        conversation.append(
-                            {
-                                "type": "function_call_output",
-                                "call_id": function_call.call_id,
-                                "output": output,
-                            }
-                        )
-                    tool_call_count += len(function_calls)
-
-            raise RuntimeError(f"The agent reached its limit of {MAX_TOOL_CALLS} tool calls.")
+                session = CodingSession(client, settings.model, recorder, CallBudget())
+                return await session.run(instructions, user_message(instruction), TOOLS, dispatch)
         finally:
             recorder.save()
 
 
-def _run_tool(task_root: Path, name: str, raw_arguments: str) -> str:
+def user_message(content: str) -> list[ResponseInputItemParam]:
+    return [{"role": "user", "content": content}]
+
+
+@dataclass
+class CallBudget:
+    """Bound model and tool requests across the entire trial."""
+
+    model_calls: int = field(default_factory=lambda: MAX_TOOL_CALLS + 1)
+    tool_calls: int = field(default_factory=lambda: MAX_TOOL_CALLS)
+
+
+@dataclass
+class CodingSession:
+    client: AsyncOpenAI
+    model: str
+    recorder: AtifRecorder
+    budget: CallBudget
+
+    async def run(
+        self,
+        instructions: str,
+        conversation: list[ResponseInputItemParam],
+        tools: list[FunctionToolParam],
+        dispatch: Callable[[str, str], Awaitable[str]],
+        *,
+        session_id: str | None = None,
+        role: str | None = None,
+    ) -> str:
+        while self.budget.model_calls > 0:
+            self.budget.model_calls -= 1
+            response = await self.client.responses.create(
+                model=self.model,
+                instructions=instructions,
+                input=conversation,
+                tools=tools,
+                store=False,
+                background=False,
+            )
+            step_id = self.recorder.record_response(response, session_id=session_id, role=role)
+            calls = [item for item in response.output if item.type == "function_call"]
+            if not calls:
+                answer = response.output_text.strip()
+                if not answer:
+                    raise RuntimeError("The model returned neither a tool call nor a final answer.")
+                if session_id is not None:
+                    conversation.append({"role": "assistant", "content": answer})
+                return answer
+
+            if len(calls) > self.budget.tool_calls:
+                raise RuntimeError(f"The agent exceeded its limit of {MAX_TOOL_CALLS} tool calls.")
+            self.budget.tool_calls -= len(calls)
+            if response.output_text:
+                conversation.append({"role": "assistant", "content": response.output_text})
+            for call in calls:
+                conversation.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.call_id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }
+                )
+                output = await dispatch(call.name, call.arguments)
+                self.recorder.record_result(call.call_id, output, step_id=step_id)
+                conversation.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": output,
+                    }
+                )
+
+        raise RuntimeError("The agent exhausted its model call budget.")
+
+
+def run_tool(task_root: Path, name: str, raw_arguments: str) -> str:
     """Validate a model tool call, run it, and return an explicit result."""
     try:
         parsed_arguments: object = json.loads(raw_arguments)

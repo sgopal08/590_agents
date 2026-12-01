@@ -13,7 +13,7 @@ from openai.types.responses import Response
 class AtifRecorder:
     """Collect one step per response and save once when the run finishes."""
 
-    def __init__(self, instruction: str, model: str) -> None:
+    def __init__(self, instruction: str, model: str, *, agent_name: str = "sgopal_agent") -> None:
         destination = os.environ.get("AGENTS590_ATIF_PATH")
         self.path = Path(destination) if destination else None
         self.steps: list[dict[str, Any]] = [
@@ -23,20 +23,24 @@ class AtifRecorder:
         self.document: dict[str, Any] = {
             "schema_version": "ATIF-v1.6",
             "session_id": str(uuid4()),
-            "agent": {"name": "sgopal_agent", "version": "0.1.0", "model_name": model},
+            "agent": {"name": agent_name, "version": "0.1.0", "model_name": model},
             "steps": self.steps,
             "final_metrics": self.totals,
         }
 
-    def record_response(self, response: Response) -> None:
+    def record_response(
+        self, response: Response, *, session_id: str | None = None, role: str | None = None
+    ) -> int:
         """Record public response text, function calls, and reported usage only."""
         if self.path is None:
-            return
+            return 0
         step: dict[str, Any] = {
             "step_id": len(self.steps) + 1,
             "source": "agent",
             "message": response.output_text,
         }
+        if session_id is not None:
+            step["extra"] = {"session_id": session_id, "role": role}
         calls: list[dict[str, Any]] = []
         for item in response.output:
             if item.type != "function_call":
@@ -73,11 +77,12 @@ class AtifRecorder:
                     total_key = "total_" + key
                     self.totals[total_key] = self.totals.get(total_key, 0) + value
         self.steps.append(step)
+        return len(self.steps)
 
-    def record_result(self, call_id: str, output: str) -> None:
+    def record_result(self, call_id: str, output: str, *, step_id: int) -> None:
         """Attach the exact tool output to the response that requested it."""
         if self.path is not None:
-            self.steps[-1]["observation"]["results"].append(
+            self.steps[step_id - 1]["observation"]["results"].append(
                 {"source_call_id": call_id, "content": output}
             )
 

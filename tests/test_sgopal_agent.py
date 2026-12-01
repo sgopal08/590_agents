@@ -179,7 +179,7 @@ def test_run_shell_does_not_forward_api_keys(
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "synthetic-azure-key")
     monkeypatch.setattr(sgopal_agent.subprocess, "run", fake_run)
 
-    result = sgopal_agent._run_tool(tmp_path, "run_shell", json.dumps({"command": "pytest -q"}))
+    result = sgopal_agent.run_tool(tmp_path, "run_shell", json.dumps({"command": "pytest -q"}))
 
     assert result == "Shell exit code: 0\n1 passed"
     assert "OPENAI_API_KEY" not in captured_environment
@@ -187,7 +187,7 @@ def test_run_shell_does_not_forward_api_keys(
 
 
 def test_run_shell_supports_shell_syntax_and_working_directory(tmp_path: Path) -> None:
-    result = sgopal_agent._run_tool(
+    result = sgopal_agent.run_tool(
         tmp_path,
         "run_shell",
         json.dumps({"command": "printf hello | tr a-z A-Z > result.txt && cat result.txt"}),
@@ -197,7 +197,7 @@ def test_run_shell_supports_shell_syntax_and_working_directory(tmp_path: Path) -
 
 
 def test_run_shell_returns_stderr_and_nonzero_exit(tmp_path: Path) -> None:
-    result = sgopal_agent._run_tool(
+    result = sgopal_agent.run_tool(
         tmp_path, "run_shell", json.dumps({"command": "printf failure >&2; exit 7"})
     )
     assert result == "Shell exit code: 7\nfailure"
@@ -205,7 +205,7 @@ def test_run_shell_returns_stderr_and_nonzero_exit(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("arguments", [{}, {"command": 42}])
 def test_run_shell_requires_a_string_command(tmp_path: Path, arguments: dict[str, object]) -> None:
-    result = sgopal_agent._run_tool(tmp_path, "run_shell", json.dumps(arguments))
+    result = sgopal_agent.run_tool(tmp_path, "run_shell", json.dumps(arguments))
     assert result == "Tool error: Tool argument 'command' must be a string."
 
 
@@ -214,7 +214,7 @@ def test_run_shell_reports_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         raise sgopal_agent.subprocess.TimeoutExpired("command", 120)
 
     monkeypatch.setattr(sgopal_agent.subprocess, "run", timeout)
-    result = sgopal_agent._run_tool(tmp_path, "run_shell", '{"command": "sleep 300"}')
+    result = sgopal_agent.run_tool(tmp_path, "run_shell", '{"command": "sleep 300"}')
     assert result == "Command exceeded the 120-second timeout."
 
 
@@ -277,13 +277,13 @@ def test_atif_records_calls_results_and_usage(
         ),
     ]
     executions: list[str] = []
-    original = sgopal_agent._run_tool
+    original = sgopal_agent.run_tool
 
     def track_tool(task_root: Path, name: str, arguments: str) -> str:
         executions.append(name)
         return original(task_root, name, arguments)
 
-    monkeypatch.setattr(sgopal_agent, "_run_tool", track_tool)
+    monkeypatch.setattr(sgopal_agent, "run_tool", track_tool)
     agent = _mock_agent(monkeypatch, responses)
     assert asyncio.run(agent.run("Write hello", RunContext(cwd=task))) == "Done."
     document = json.loads(log.read_text())
@@ -405,3 +405,100 @@ def test_atif_write_failure_preserves_outcome(
     else:
         assert asyncio.run(agent.run("Finish", RunContext(cwd=tmp_path))) == "Done"
     assert "could not write ATIF" in capsys.readouterr().err
+
+
+def _team_response(message: str = "", calls: tuple[SimpleNamespace, ...] = ()) -> SimpleNamespace:
+    return SimpleNamespace(
+        output=list(calls),
+        output_text=message,
+        usage=SimpleNamespace(input_tokens=10, output_tokens=2),
+    )
+
+
+def test_fixed_hands_plan_and_review_to_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents590.collaboration import UNCOpenAISettings
+    from agents590.sanjana_katie_agent_fixed import FixedAgent
+
+    responses = MockResponses(
+        [
+            _team_response("Plan the change."),
+            _team_response("Draft is ready."),
+            _team_response("Check the edge case."),
+            _team_response("Revision complete."),
+        ]
+    )
+    monkeypatch.setattr(
+        UNCOpenAISettings, "from_env", lambda **kwargs: MockSettings(MockClient(responses))
+    )
+    path = tmp_path / "trajectory.json"
+    monkeypatch.setenv("AGENTS590_ATIF_PATH", str(path))
+
+    assert asyncio.run(FixedAgent().run("Implement a change.", RunContext(tmp_path))) == (
+        "Revision complete."
+    )
+
+    trace = json.loads(path.read_text())
+    assert [step["extra"]["role"] for step in trace["steps"][1:]] == [
+        "planner",
+        "lead",
+        "reviewer",
+        "lead",
+    ]
+    assert "Plan the change." in str(responses.requests[1]["input"])
+    assert "Check the edge case." in str(responses.requests[3]["input"])
+    assert trace["extra"]["team_size"] == 3
+    assert trace["final_metrics"]["total_prompt_tokens"] == 40
+
+
+@pytest.mark.parametrize(("cap", "requested", "recruited"), [(None, 0, 0), (None, 3, 2), (5, 5, 4)])
+def test_adaptive_delegation_cap_and_nested_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: int | None,
+    requested: int,
+    recruited: int,
+) -> None:
+    from agents590.collaboration import UNCOpenAISettings
+    from agents590.sanjana_katie_agent_adaptive import AdaptiveAgent
+
+    monkeypatch.delenv("AGENTS590_MAX_AGENTS", raising=False)
+    if cap is not None:
+        monkeypatch.setenv("AGENTS590_MAX_AGENTS", str(cap))
+    calls = tuple(
+        _function_call(
+            "delegate",
+            {"role": "compatibility specialist", "assignment": f"Check {i}"},
+            f"call-{i}",
+        )
+        for i in range(requested)
+    )
+    script = [_team_response(calls=calls)] if calls else []
+    for index in range(recruited):
+        script.extend(
+            [
+                _team_response(calls=(_function_call("list_files", {}, f"read-{index}"),)),
+                _team_response(f"Finding {index}"),
+            ]
+        )
+    script.append(_team_response("Done."))
+    responses = MockResponses(script)
+    monkeypatch.setattr(
+        UNCOpenAISettings, "from_env", lambda **kwargs: MockSettings(MockClient(responses))
+    )
+    path = tmp_path / "trajectory.json"
+    monkeypatch.setenv("AGENTS590_ATIF_PATH", str(path))
+
+    assert asyncio.run(AdaptiveAgent().run("Implement a change.", RunContext(tmp_path))) == "Done."
+
+    trace = json.loads(path.read_text())
+    assert trace["extra"]["team_size"] == recruited + 1
+    assert trace["final_metrics"]["total_prompt_tokens"] == 10 * len(script)
+    if calls:
+        results = trace["steps"][1]["observation"]["results"]
+        assert [result["source_call_id"] for result in results] == [
+            f"call-{i}" for i in range(requested)
+        ]
+        assert results[0]["content"] == "Finding 0"
+        assert "Delegation denied" in results[-1]["content"]

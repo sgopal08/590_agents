@@ -4,7 +4,7 @@
     "dockerfile": "Dockerfile",
     "context": ".."
   },
-  "workspaceMount": "source=sgopal-bootstrap-${devcontainerId},target=/workspaces/590_agents,type=volume",
+  "workspaceMount": "source=sgopal-bootstrap-590-agents,target=/workspaces/590_agents,type=volume",
   "workspaceFolder": "/workspaces/590_agents",
   "remoteUser": "dev",
   "updateRemoteUserUID": false,
